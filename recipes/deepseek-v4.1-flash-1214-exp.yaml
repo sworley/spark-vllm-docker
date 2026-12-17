@@ -1,0 +1,81 @@
+# Recipe: DeepSeek V4.1 Flash 1214 Exp (Vision)
+#
+# vLLM serving deepseek-ai/DeepSeek-V4.1-Flash-1214 (vision-language, FP8 weights /
+# FP4 experts) on the dual-Spark SM121 cluster using the B12X-optimized serving stack.
+#
+# This recipe is derived from the *currently running* deployment, which is defined on
+# the `sworley.ai.attempt.4.DS` branch:
+#
+#   * references/deepseek-v4-flash-vision-exp.yaml  (the working V4-Flash-Vision-Exp recipe)
+#   * systemd/deepseek-v4-flash-vision-exp.service  (the live systemd user unit)
+#
+# We keep the same B12X stack (vllm-node-b12x, --exp-b12x, CUTE_DSL_ARCH=sm_121a,
+# DSpark speculative decoding) and the same 2-node tensor-parallel topology. The
+# model-specific changes for V4.1 are drawn from the V4.1 reference recipes
+# (`recipes/3x-spark-cluster/deepseek-v4.1-flash.yaml` / `4x-spark-cluster`) and the
+# research-provided reference implementation vendored at
+# `reference/deepseek-v4.1-flash-1214/` (see `encoding/README.md` for the V4.1
+# prompt-format deltas vs V4).
+
+recipe_version: "1"
+name: DeepSeek-V4.1-Flash-1214-Exp
+description: vLLM serving deepseek-ai/DeepSeek-V4.1-Flash-1214 on a dual Sparks using B12X docker
+
+model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+container: vllm-node-b12x
+
+build_args:
+  - --exp-b12x
+
+cluster_only: true
+
+mods: []
+#  - mods/instanttensor-hybrid-draft-loader
+#  - mods/drop-caches
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  # Leave room for host and distributed-worker allocations in Spark's shared RAM
+  # (matches the deployed V4-Flash-Vision-Exp recipe on the same 2-node hardware).
+  gpu_memory_utilization: 0.8
+  max_model_len: auto
+  block_size: 256
+  max_num_seqs: 2
+  max_num_batched_tokens: 4096
+  num_speculative_tokens: 7
+
+env:
+  # V4.1 serving additions (ROCe allreduce, compile workers, MXFP8 LM head).
+  # V4.1 enables breakable CUDA graphs (V4-Flash-Vision-Exp disabled them).
+  VLLM_ENABLE_ROCE_ALLREDUCE: "1"
+  VLLM_ROCE_ALLREDUCE_MAX_SIZE: "2MB"
+  B12X_COMPILE_WORKERS: "4"
+  CUTE_DSL_ARCH: "sm_121a"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+  VLLM_MXFP8_LM_HEAD: "1"
+
+command: |
+  vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+      --host {host} \
+      --port {port} \
+      --dtype bfloat16 \
+      --tensor-parallel-size {tensor_parallel} \
+      --load-format b12x \
+      --block-size {block_size} \
+      --enable-prefix-caching \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --limit-mm-per-prompt '{{"image":1}}' \
+      --engram-config '{{"cpu_offload":false,"table_memory":"disk"}}' \
+      --linear-backend b12x \
+      --moe-backend b12x \
+      --attention-backend b12x \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens},"draft_tensor_parallel_size":{tensor_parallel},"attention_backend":"B12X","draft_sample_method":"probabilistic","rejection_sample_method":"standard","enable_adaptive_verification":true}}' \
+      --reasoning-parser deepseek_v41 \
+      --tool-call-parser deepseek_v41 \
+      --enable-auto-tool-choice
